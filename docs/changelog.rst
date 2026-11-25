@@ -7,6 +7,11 @@ Unreleased
 
 * Drop Python 3.10 support.
 
+* Apply fixers one at a time when several have changes for the same file, re-parsing the file between each.
+  Previously, fixers that changed the same code could clash, crashing or producing invalid syntax.
+  For example, :ref:`timezone_fixedoffset <timezone_fixedoffset>` and :ref:`utils_timezone <utils_timezone>` crashed on ``from django.utils.timezone import FixedOffset, utc``.
+  Files that need no changes, or changes from only one fixer, are still processed in a single pass.
+
 1.33.0 (2026-10-02)
 -------------------
 

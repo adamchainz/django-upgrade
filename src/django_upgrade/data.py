@@ -88,6 +88,7 @@ class State:
 
 AST_T = TypeVar("AST_T", bound=ast.AST)
 TokenFunc = Callable[[list[Token], int], None]
+TokenFuncs = dict[Offset, list[TokenFunc]]
 ASTFunc = Callable[
     [State, AST_T, tuple[ast.AST, ...]], Iterable[tuple[Offset, TokenFunc]]
 ]
@@ -115,16 +116,22 @@ def visit(
     tree: ast.Module,
     settings: Settings,
     filename: str,
-) -> dict[Offset, list[TokenFunc]]:
+) -> dict[Fixer, TokenFuncs]:
+    """
+    Visit the tree with all enabled fixers, returning the token functions
+    they enqueued, grouped by fixer.
+    """
     state = State(
         settings=settings,
         filename=filename,
         from_imports=defaultdict(set),
     )
-    dispatch = get_ast_funcs(state, settings)
+    dispatch, func_fixers = get_ast_funcs(state, settings)
 
     nodes: list[tuple[ast.AST, tuple[ast.AST, ...]]] = [(tree, ())]
-    ret = defaultdict(list)
+    # Fixers rarely yield anything, so collect what they do flat and group it
+    # by fixer afterwards, keeping the loop tight.
+    found: list[tuple[ASTFunc[Any], Offset, TokenFunc]] = []
     while nodes:
         node, parents = nodes.pop()
         node_type = type(node)
@@ -147,7 +154,7 @@ def visit(
 
             for ast_func in ast_funcs:
                 for offset, token_func in ast_func(state, node, parents):
-                    ret[offset].append(token_func)
+                    found.append((ast_func, offset, token_func))
 
         if (
             isinstance(node, ast.ImportFrom)
@@ -176,6 +183,12 @@ def visit(
                 for subvalue in reversed(value):
                     if isinstance(subvalue, ast.AST):
                         nodes.append((subvalue, subparents))
+
+    ret: dict[Fixer, TokenFuncs] = {}
+    for ast_func, offset, token_func in found:
+        ret.setdefault(func_fixers[ast_func], {}).setdefault(offset, []).append(
+            token_func
+        )
     return ret
 
 
@@ -261,10 +274,13 @@ TypeDispatch = tuple[
 ]
 Dispatch = dict[type[ast.AST], TypeDispatch]
 
-_dispatch_cache: dict[tuple[Fixer, ...], Dispatch] = {}
+# Maps each registered callback back to its fixer.
+FuncFixers = dict[ASTFunc[Any], "Fixer"]
+
+_dispatch_cache: dict[tuple[Fixer, ...], tuple[Dispatch, FuncFixers]] = {}
 
 
-def get_ast_funcs(state: State, settings: Settings) -> Dispatch:
+def get_ast_funcs(state: State, settings: Settings) -> tuple[Dispatch, FuncFixers]:
     enabled = tuple(
         fixer
         for fixer in FIXERS.values()
@@ -278,9 +294,12 @@ def get_ast_funcs(state: State, settings: Settings) -> Dispatch:
         pass
 
     registered: defaultdict[type[ast.AST], list[Registration]] = defaultdict(list)
+    func_fixers: FuncFixers = {}
     for fixer in enabled:
         for type_, type_funcs in fixer.ast_funcs.items():
             registered[type_].extend(type_funcs)
+            for func, _ in type_funcs:
+                func_fixers[func] = fixer
 
     dispatch: Dispatch = {}
     for type_, type_funcs in registered.items():
@@ -298,5 +317,5 @@ def get_ast_funcs(state: State, settings: Settings) -> Dispatch:
             },
         )
 
-    _dispatch_cache[enabled] = dispatch
-    return dispatch
+    _dispatch_cache[enabled] = (dispatch, func_fixers)
+    return dispatch, func_fixers

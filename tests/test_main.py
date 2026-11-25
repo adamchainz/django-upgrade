@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+import ast
 import gc
 import io
 import re
 import subprocess
 import sys
+from collections.abc import Callable, Generator, Iterable
 from contextlib import chdir
 from textwrap import dedent
 from unittest import mock
 
 import pytest
-from tokenize_rt import UNIMPORTANT_WS, src_to_tokens
+from tokenize_rt import UNIMPORTANT_WS, Offset, Token, src_to_tokens
 
 from django_upgrade import __main__  # noqa: F401
+from django_upgrade.ast import ast_start_offset
+from django_upgrade.data import FIXERS, Fixer, Settings, State, TokenFunc
 from django_upgrade.main import (
+    apply_fixers,
     fixup_dedent_tokens,
     gc_threshold,
     get_target_version,
@@ -441,3 +446,146 @@ def test_main_list_fixers_filename(tmp_path, capsys):
     assert excinfo.value.code == 0
     # No change
     assert path.read_text() == source
+
+
+@pytest.fixture
+def make_fixer() -> Generator[Callable[..., Fixer]]:
+    """
+    Make temporary fixers that rewrite names per the given mapping, where
+    mapping a name to itself enqueues a token function that changes nothing.
+    """
+    made: list[Fixer] = []
+
+    def make(name: str, min_version: tuple[int, int], renames: dict[str, str]) -> Fixer:
+        fixer = Fixer(f"tests.{name}", min_version=min_version)
+        made.append(fixer)
+
+        @fixer.register(ast.Name, names=renames)
+        def visit_Name(
+            state: State, node: ast.Name, parents: tuple[ast.AST, ...]
+        ) -> Iterable[tuple[Offset, TokenFunc]]:
+            def rename(tokens: list[Token], i: int) -> None:
+                tokens[i] = tokens[i]._replace(src=renames[node.id])
+
+            yield ast_start_offset(node), rename
+
+        return fixer
+
+    try:
+        yield make
+    finally:
+        for fixer in made:
+            del FIXERS[fixer.name]
+
+
+def test_apply_fixers_order(make_fixer):
+    """
+    When several fixers have changes, the one with the lowest minimum
+    version, then name, applies first.
+    """
+    make_fixer("c_fixer", (2, 0), {"x": "by_c"})
+    make_fixer("b_fixer", (2, 0), {"x": "by_b"})
+    make_fixer("a_fixer", (3, 0), {"x": "by_a"})
+    settings = Settings(
+        target_version=(5, 0), only_fixers={"a_fixer", "b_fixer", "c_fixer"}
+    )
+
+    result = apply_fixers("x\n", settings, "example.py")
+
+    assert result == "by_b\n"
+
+
+def test_apply_fixers_multiple_passes(make_fixer):
+    """
+    When several fixers have changes, they apply in separate passes, each
+    seeing the output of the previous ones.
+    """
+    make_fixer("a_fixer", (1, 0), {"a": "b", "x": "x2"})
+    make_fixer("b_fixer", (2, 0), {"b": "c", "y": "y2"})
+    make_fixer("c_fixer", (3, 0), {"c": "d", "z": "z2"})
+    settings = Settings(
+        target_version=(5, 0), only_fixers={"a_fixer", "b_fixer", "c_fixer"}
+    )
+
+    result = apply_fixers("a\nx\ny\nz\n", settings, "example.py")
+
+    assert result == "d\nx2\ny2\nz2\n"
+
+
+def test_apply_fixers_stops_after_sole_fixer(make_fixer):
+    """
+    When only one fixer has changes, they apply without visiting again.
+    """
+    make_fixer("a_fixer", (1, 0), {"a": "b"})
+    make_fixer("b_fixer", (1, 0), {"b": "c"})
+    settings = Settings(target_version=(5, 0), only_fixers={"a_fixer", "b_fixer"})
+
+    result = apply_fixers("a\n", settings, "example.py")
+
+    assert result == "b\n"
+
+
+def test_apply_fixers_skips_fixer_without_changes(make_fixer):
+    """
+    A fixer whose token functions change nothing does not block later fixers.
+    """
+    make_fixer("a_fixer", (1, 0), {"a": "a"})
+    make_fixer("b_fixer", (2, 0), {"b": "c"})
+    make_fixer("c_fixer", (3, 0), {"a": "a"})
+    settings = Settings(
+        target_version=(5, 0), only_fixers={"a_fixer", "b_fixer", "c_fixer"}
+    )
+
+    result = apply_fixers("a\nb\n", settings, "example.py")
+
+    assert result == "a\nc\n"
+
+
+def test_apply_fixers_no_fixer_changes(make_fixer, capsys):
+    make_fixer("a_fixer", (1, 0), {"a": "a"})
+    make_fixer("b_fixer", (2, 0), {"a": "a"})
+    settings = Settings(target_version=(5, 0), only_fixers={"a_fixer", "b_fixer"})
+
+    result = apply_fixers("a\n", settings, "example.py")
+
+    assert result == "a\n"
+    assert capsys.readouterr() == ("", "")
+
+
+def test_apply_fixers_loop(make_fixer, capsys):
+    """
+    Fixers that undo each other's changes leave the source unchanged, with a
+    warning.
+    """
+    make_fixer("a_fixer", (1, 0), {"a": "b"})
+    make_fixer("b_fixer", (2, 0), {"b": "a"})
+    make_fixer("c_fixer", (3, 0), {"c": "c"})
+    settings = Settings(
+        target_version=(5, 0), only_fixers={"a_fixer", "b_fixer", "c_fixer"}
+    )
+
+    result = apply_fixers("a\nc\n", settings, "example.py")
+
+    assert result == "a\nc\n"
+    assert capsys.readouterr() == (
+        "",
+        "example.py: fixers are undoing each other's changes, leaving unchanged."
+        + " Please report this as a bug.\n",
+    )
+
+
+def test_main_loop_stdin(make_fixer, capsys):
+    make_fixer("a_fixer", (1, 0), {"a": "b"})
+    make_fixer("b_fixer", (2, 0), {"b": "a"})
+    make_fixer("c_fixer", (3, 0), {"c": "c"})
+    stdin = io.TextIOWrapper(io.BytesIO(b"a\nc\n"), "UTF-8")
+
+    with mock.patch.object(sys, "stdin", stdin):
+        result = main(["--target-version", "5.0", "-"])
+
+    assert result == 0
+    assert capsys.readouterr() == (
+        "a\nc\n",
+        "stdin: fixers are undoing each other's changes, leaving unchanged."
+        + " Please report this as a bug.\n",
+    )

@@ -19,7 +19,7 @@ from tokenize_rt import (
 )
 
 from django_upgrade.ast import ast_parse
-from django_upgrade.data import FIXERS, Settings, visit
+from django_upgrade.data import FIXERS, Settings, TokenFuncs, visit
 from django_upgrade.tokens import DEDENT
 
 SUPPORTED_TARGET_VERSIONS = {
@@ -261,16 +261,55 @@ def fix_file(
 
 
 def apply_fixers(contents_text: str, settings: Settings, filename: str) -> str:
-    try:
-        ast_obj = ast_parse(contents_text)
-    except SyntaxError:
-        return contents_text
+    """
+    Apply fixers to the given source, one fixer at a time.
 
-    callbacks = visit(ast_obj, settings, filename)
+    Most files need no changes, so the first pass visits with all fixers at
+    once. Fixers plan their changes against the source as parsed, unaware of
+    each other, so applying several at once can clash. Hence, when several
+    fixers have changes, apply only those of the first one, ordered by
+    minimum Django version then name, and then visit the new source again,
+    repeating until at most one fixer has changes left.
+    """
+    contents_text_orig = contents_text
+    seen = {contents_text}
+    while True:
+        try:
+            ast_obj = ast_parse(contents_text)
+        except SyntaxError:
+            return contents_text
 
-    if not callbacks:
-        return contents_text
+        fixer_callbacks = visit(ast_obj, settings, filename)
+        if not fixer_callbacks:
+            return contents_text
 
+        # Apply the first fixer that changes the source, since token
+        # functions may decide to do nothing.
+        fixers = sorted(fixer_callbacks, key=lambda f: (f.min_version, f.name))
+        for fixer in fixers:
+            new_text = apply_token_funcs(contents_text, fixer_callbacks[fixer])
+            if new_text != contents_text:
+                break
+        else:
+            return contents_text
+        contents_text = new_text
+
+        if fixer is fixers[-1]:
+            # No other fixers have changes left.
+            return contents_text
+
+        if contents_text in seen:
+            display_name = "stdin" if filename == "-" else filename
+            print(
+                f"{display_name}: fixers are undoing each other's changes, "
+                + "leaving unchanged. Please report this as a bug.",
+                file=sys.stderr,
+            )
+            return contents_text_orig
+        seen.add(contents_text)
+
+
+def apply_token_funcs(contents_text: str, callbacks: TokenFuncs) -> str:
     tokens = src_to_tokens(contents_text)
 
     fixup_dedent_tokens(tokens)
@@ -278,8 +317,6 @@ def apply_fixers(contents_text: str, settings: Settings, filename: str) -> str:
     for i, token in reversed_enumerate(tokens):
         if not token.src:
             continue
-        # though this is a defaultdict, by using `.get()` this function's
-        # self time is almost 50% faster
         for callback in callbacks.get(token.offset, ()):
             callback(tokens, i)
 

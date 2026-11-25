@@ -7,10 +7,13 @@ Unreleased
 
 * Drop Python 3.10 support.
 
-* Apply fixers one at a time when several have changes for the same file, re-parsing the file between each.
-  Previously, fixers that changed the same code could clash, crashing or producing invalid syntax.
+* Apply fixers one at a time, re-parsing the file after each one that makes changes, until none have changes left.
+  Previously, all fixers applied in a single pass, so those that changed the same code could clash, crashing or producing invalid syntax.
   For example, :ref:`timezone_fixedoffset <timezone_fixedoffset>` and :ref:`utils_timezone <utils_timezone>` crashed on ``from django.utils.timezone import FixedOffset, utc``.
-  Files that need no changes, or changes from only one fixer, are still processed in a single pass.
+  This also means that one run now makes all possible changes, where previously a second run could make more.
+  Files that need no changes are still checked in a single pass.
+
+* Leave files unchanged, with a warning naming the fixers responsible, when fixers produce invalid syntax or keep changing each other's output.
 
 1.33.0 (2026-10-02)
 -------------------

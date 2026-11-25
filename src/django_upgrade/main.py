@@ -260,53 +260,71 @@ def fix_file(
     return returncode
 
 
+# A limit on the number of passes in apply_fixers(), to stop fixers that
+# never settle. Far more than real code needs, since each pass applies all of
+# one fixer's changes.
+MAX_PASSES = 200
+
+
 def apply_fixers(contents_text: str, settings: Settings, filename: str) -> str:
     """
     Apply fixers to the given source, one fixer at a time.
 
-    Most files need no changes, so the first pass visits with all fixers at
-    once. Fixers plan their changes against the source as parsed, unaware of
-    each other, so applying several at once can clash. Hence, when several
-    fixers have changes, apply only those of the first one, ordered by
-    minimum Django version then name, and then visit the new source again,
-    repeating until at most one fixer has changes left.
+    Most files need no changes, so each pass visits with all fixers at once.
+    Fixers plan their changes against the source as parsed, unaware of each
+    other, so applying several at once can clash. Hence, each pass applies
+    only the first fixer that changes the source, ordered by minimum Django
+    version then name, and passes repeat until no fixer changes the source.
+
+    If fixers misbehave, warn and return the source unchanged.
     """
     contents_text_orig = contents_text
-    seen = {contents_text}
+    # Names of the fixers applied so far, in order.
+    applied: list[str] = []
+    # Maps each source seen to the number of fixers applied to reach it.
+    seen = {contents_text: 0}
+
+    def bug(message: str) -> str:
+        display_name = "stdin" if filename == "-" else filename
+        print(
+            f"{display_name}: not changed because {message}."
+            + " Please report this as a bug.",
+            file=sys.stderr,
+        )
+        return contents_text_orig
+
     while True:
         try:
             ast_obj = ast_parse(contents_text)
         except SyntaxError:
-            return contents_text
+            if not applied:
+                return contents_text
+            return bug(f"fixer {applied[-1]} produced invalid syntax")
 
         fixer_callbacks = visit(ast_obj, settings, filename)
-        if not fixer_callbacks:
-            return contents_text
 
-        # Apply the first fixer that changes the source, since token
-        # functions may decide to do nothing.
-        fixers = sorted(fixer_callbacks, key=lambda f: (f.min_version, f.name))
-        for fixer in fixers:
+        # Token functions may decide to do nothing, so try fixers until one
+        # changes the source.
+        for fixer in sorted(fixer_callbacks, key=lambda f: (f.min_version, f.name)):
             new_text = apply_token_funcs(contents_text, fixer_callbacks[fixer])
             if new_text != contents_text:
                 break
         else:
             return contents_text
-        contents_text = new_text
 
-        if fixer is fixers[-1]:
-            # No other fixers have changes left.
-            return contents_text
+        contents_text = new_text
+        applied.append(fixer.name)
 
         if contents_text in seen:
-            display_name = "stdin" if filename == "-" else filename
-            print(
-                f"{display_name}: fixers are undoing each other's changes, "
-                + "leaving unchanged. Please report this as a bug.",
-                file=sys.stderr,
+            looping = sorted(set(applied[seen[contents_text] :]))
+            return bug(
+                f"fixers kept undoing each other's changes: {', '.join(looping)}"
             )
-            return contents_text_orig
-        seen.add(contents_text)
+        seen[contents_text] = len(applied)
+
+        if len(applied) == MAX_PASSES:
+            unsettled = sorted(set(applied[MAX_PASSES // 2 :]))
+            return bug(f"fixers did not finish: {', '.join(unsettled)}")
 
 
 def apply_token_funcs(contents_text: str, callbacks: TokenFuncs) -> str:

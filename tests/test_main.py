@@ -512,17 +512,18 @@ def test_apply_fixers_multiple_passes(make_fixer):
     assert result == "d\nx2\ny2\nz2\n"
 
 
-def test_apply_fixers_stops_after_sole_fixer(make_fixer):
+def test_apply_fixers_revisits_after_sole_fixer(make_fixer):
     """
-    When only one fixer has changes, they apply without visiting again.
+    Changes from one fixer can lead to changes from another, even when it
+    initially had none.
     """
-    make_fixer("a_fixer", (1, 0), {"a": "b"})
+    make_fixer("a_fixer", (2, 0), {"a": "b"})
     make_fixer("b_fixer", (1, 0), {"b": "c"})
     settings = Settings(target_version=(5, 0), only_fixers={"a_fixer", "b_fixer"})
 
     result = apply_fixers("a\n", settings, "example.py")
 
-    assert result == "b\n"
+    assert result == "c\n"
 
 
 def test_apply_fixers_skips_fixer_without_changes(make_fixer):
@@ -555,21 +556,69 @@ def test_apply_fixers_no_fixer_changes(make_fixer, capsys):
 def test_apply_fixers_loop(make_fixer, capsys):
     """
     Fixers that undo each other's changes leave the source unchanged, with a
-    warning.
+    warning naming them.
     """
     make_fixer("a_fixer", (1, 0), {"a": "b"})
-    make_fixer("b_fixer", (2, 0), {"b": "a"})
-    make_fixer("c_fixer", (3, 0), {"c": "c"})
+    make_fixer("b_fixer", (2, 0), {"b": "c"})
+    make_fixer("c_fixer", (3, 0), {"c": "b"})
     settings = Settings(
         target_version=(5, 0), only_fixers={"a_fixer", "b_fixer", "c_fixer"}
     )
 
-    result = apply_fixers("a\nc\n", settings, "example.py")
+    result = apply_fixers("a\n", settings, "example.py")
 
-    assert result == "a\nc\n"
+    assert result == "a\n"
     assert capsys.readouterr() == (
         "",
-        "example.py: fixers are undoing each other's changes, leaving unchanged."
+        "example.py: not changed because fixers kept undoing each other's"
+        + " changes: b_fixer, c_fixer. Please report this as a bug.\n",
+    )
+
+
+def test_apply_fixers_invalid_syntax(make_fixer, capsys):
+    """
+    A fixer that produces invalid syntax leaves the source unchanged, with a
+    warning naming it.
+    """
+    make_fixer("a_fixer", (1, 0), {"a": "b"})
+    make_fixer("b_fixer", (2, 0), {"b": "("})
+    settings = Settings(target_version=(5, 0), only_fixers={"a_fixer", "b_fixer"})
+
+    result = apply_fixers("a\n", settings, "example.py")
+
+    assert result == "a\n"
+    assert capsys.readouterr() == (
+        "",
+        "example.py: not changed because fixer b_fixer produced invalid syntax."
+        + " Please report this as a bug.\n",
+    )
+
+
+def test_apply_fixers_never_finishing(make_fixer, capsys):
+    """
+    Fixers that keep making changes leave the source unchanged, with a
+    warning naming them.
+    """
+    make_fixer("a_fixer", (1, 0), {"a": "b"})
+    fixer = make_fixer("b_fixer", (2, 0), {})
+
+    @fixer.register(ast.Name)
+    def visit_Name(
+        state: State, node: ast.Name, parents: tuple[ast.AST, ...]
+    ) -> Iterable[tuple[Offset, TokenFunc]]:
+        def extend(tokens: list[Token], i: int) -> None:
+            tokens[i] = tokens[i]._replace(src=tokens[i].src + "_")
+
+        yield ast_start_offset(node), extend
+
+    settings = Settings(target_version=(5, 0), only_fixers={"a_fixer", "b_fixer"})
+
+    result = apply_fixers("a\n", settings, "example.py")
+
+    assert result == "a\n"
+    assert capsys.readouterr() == (
+        "",
+        "example.py: not changed because fixers did not finish: b_fixer."
         + " Please report this as a bug.\n",
     )
 
@@ -577,15 +626,14 @@ def test_apply_fixers_loop(make_fixer, capsys):
 def test_main_loop_stdin(make_fixer, capsys):
     make_fixer("a_fixer", (1, 0), {"a": "b"})
     make_fixer("b_fixer", (2, 0), {"b": "a"})
-    make_fixer("c_fixer", (3, 0), {"c": "c"})
-    stdin = io.TextIOWrapper(io.BytesIO(b"a\nc\n"), "UTF-8")
+    stdin = io.TextIOWrapper(io.BytesIO(b"a\n"), "UTF-8")
 
     with mock.patch.object(sys, "stdin", stdin):
-        result = main(["--target-version", "5.0", "-"])
+        result = main(["--only", "a_fixer", "--only", "b_fixer", "-"])
 
     assert result == 0
     assert capsys.readouterr() == (
-        "a\nc\n",
-        "stdin: fixers are undoing each other's changes, leaving unchanged."
-        + " Please report this as a bug.\n",
+        "a\n",
+        "stdin: not changed because fixers kept undoing each other's changes:"
+        + " a_fixer, b_fixer. Please report this as a bug.\n",
     )

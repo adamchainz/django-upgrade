@@ -723,6 +723,9 @@ This only applies in files that use ``from django.contrib import admin`` or ``fr
 Rewrites functions that have admin display attributes assigned to them to use the new |@admin.display decorator|_.
 This only applies in files that use ``from django.contrib import admin`` or ``from django.contrib.gis import admin``.
 
+In a models module, it can also rewrite methods on direct ``models.Model`` subclasses when the module uses ``from django.db import models``.
+In that case it adds ``from django.contrib import admin as django_admin`` if the name ``django_admin`` is not already used and the module has no wildcard imports.
+
 .. |@admin.display decorator| replace:: ``@admin.display()`` decorator
 .. _@admin.display decorator: https://docs.djangoproject.com/en/stable/ref/contrib/admin/#django.contrib.admin.display
 

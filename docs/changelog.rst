@@ -7,6 +7,10 @@ Unreleased
 
 * Drop Python 3.10 support.
 
+* Fix the ``get_connection`` fixer misclassifying a ``connection=get_connection()`` argument to a function that is merely named like a Django mail send function, which removed the import while leaving the call, causing a ``NameError``. Such calls are now rewritten to ``mailers.default`` like any other standalone usage.
+
+* Fix the ``get_connection`` fixer introducing the bare name ``mailers`` when the module binds ``mailers`` to something else, which silently changed behaviour. Such modules are now skipped.
+
 1.33.0 (2026-10-02)
 -------------------
 

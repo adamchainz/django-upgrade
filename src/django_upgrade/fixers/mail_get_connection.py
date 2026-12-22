@@ -13,7 +13,11 @@ from weakref import WeakKeyDictionary
 
 from tokenize_rt import Offset, Token
 
-from django_upgrade.ast import ast_start_offset, is_rewritable_import_from
+from django_upgrade.ast import (
+    ast_start_offset,
+    get_module_names,
+    is_rewritable_import_from,
+)
 from django_upgrade.data import Fixer, State, TokenFunc
 from django_upgrade.tokens import (
     CODE,
@@ -64,7 +68,9 @@ def visit_ImportFrom(
         module = parents[0]
         assert isinstance(module, ast.Module)
         unrewritable, standalone_no_arg = _direct_get_connection_usage(module)
-        if unrewritable == 0:
+        if unrewritable == 0 and not (
+            standalone_no_arg > 0 and not _mailers_name_available(module)
+        ):
             if standalone_no_arg > 0:
                 name_map: dict[str, str] = {GET_CONNECTION: MAILERS}
             else:
@@ -113,7 +119,7 @@ def visit_Call(
         module = parents[0]
         assert isinstance(module, ast.Module)
         unrewritable, _ = _direct_get_connection_usage(module)
-        if unrewritable == 0:
+        if unrewritable == 0 and _mailers_name_available(module):
             yield (
                 ast_start_offset(node),
                 partial(
@@ -148,25 +154,73 @@ def visit_Call(
                 break
 
 
+_imported_names_cache: WeakKeyDictionary[ast.Module, dict[str, frozenset[str]]] = (
+    WeakKeyDictionary()
+)
+
+
+def _imported_names(module: ast.Module, module_name: str) -> frozenset[str]:
+    """
+    Return the names imported from module_name with ``from module_name import name``.
+
+    Read from the module's own imports rather than State.from_imports, which is
+    only populated as the tree is walked and so misses imports that appear after
+    the node being visited.
+    """
+    try:
+        cache = _imported_names_cache[module]
+    except KeyError:
+        cache = {}
+        _imported_names_cache[module] = cache
+    try:
+        return cache[module_name]
+    except KeyError:
+        pass
+    names = frozenset(
+        alias.name
+        for node in ast.walk(module)
+        if isinstance(node, ast.ImportFrom)
+        and node.level == 0
+        and node.module == module_name
+        for alias in node.names
+        if alias.asname is None and alias.name != "*"
+    )
+    cache[module_name] = names
+    return names
+
+
+def _mailers_name_available(module: ast.Module) -> bool:
+    """
+    Return True when introducing the bare name ``mailers`` is safe, that is the
+    module does not bind the name itself or already imports the Django mailers.
+    """
+    return MAILERS not in get_module_names(module) or MAILERS in _imported_names(
+        module, MAIL_MODULE
+    )
+
+
 def _is_inline_connection_kwarg(parents: tuple[ast.AST, ...]) -> bool:
     """Return True if the node is a connection= kwarg in a mail send function call."""
-    return (
+    if not (
         len(parents) >= 2
         and isinstance(parents[-1], ast.keyword)
         and parents[-1].arg == "connection"
         and isinstance(parents[-2], ast.Call)
-        and (
-            (
-                isinstance(parents[-2].func, ast.Name)
-                and parents[-2].func.id in MAIL_SEND_FUNCTIONS
-            )
-            or (
-                isinstance(parents[-2].func, ast.Attribute)
-                and parents[-2].func.attr in MAIL_SEND_FUNCTIONS
-                and isinstance(parents[-2].func.value, ast.Name)
-                and parents[-2].func.value.id == MAIL_NAME
-            )
+    ):
+        return False
+    module = parents[0]
+    assert isinstance(module, ast.Module)
+    func = parents[-2].func
+    if isinstance(func, ast.Name):
+        return func.id in MAIL_SEND_FUNCTIONS and func.id in _imported_names(
+            module, MAIL_MODULE
         )
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr in MAIL_SEND_FUNCTIONS
+        and isinstance(func.value, ast.Name)
+        and func.value.id == MAIL_NAME
+        and MAIL_NAME in _imported_names(module, CORE_MODULE)
     )
 
 

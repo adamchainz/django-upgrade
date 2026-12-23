@@ -914,3 +914,126 @@ class TestDisplayFunctions:
 
             """,
         )
+
+
+class TestModelDisplayFunctions:
+    def test_display_method_in_model(self):
+        check_transformed(
+            """\
+            from django.db import models
+
+            class Book(models.Model):
+                def published(self):
+                    ...
+
+                published.boolean = True
+            """,
+            """\
+            from django.contrib import admin as django_admin
+            from django.db import models
+
+            class Book(models.Model):
+                @django_admin.display(
+                    boolean=True
+                )
+                def published(self):
+                    ...
+
+            """,
+            filename="books/models.py",
+        )
+
+    def test_no_change_if_alias_is_already_bound(self):
+        check_noop(
+            """\
+            from django.db import models
+
+            django_admin = object()
+
+            class Book(models.Model):
+                def published(self):
+                    ...
+
+                published.boolean = True
+            """,
+            filename="books/models.py",
+        )
+
+    def test_no_change_if_models_is_reimported(self):
+        check_noop(
+            """\
+            from django.db import models
+            from unrelated_package import models
+
+            class Book(models.Model):
+                def published(self):
+                    ...
+
+                published.boolean = True
+            """,
+            filename="books/models.py",
+        )
+
+    def test_no_change_for_non_model_class(self):
+        check_noop(
+            """\
+            from django.db import models
+
+            class Book:
+                def published(self):
+                    ...
+
+                published.boolean = True
+            """,
+            filename="books/models.py",
+        )
+
+    def test_repeated_runs_leave_unrelated_helper_alone(self):
+        check_noop(
+            """\
+            from django.contrib import admin as django_admin
+            from django.db import models
+
+            def helper(obj):
+                ...
+
+            helper.short_description = "Not a display function"
+
+            class Book(models.Model):
+                @django_admin.display(boolean=True)
+                def published(self):
+                    ...
+            """,
+            filename="books/models.py",
+        )
+
+    def test_wildcard_import(self):
+        check_noop(
+            """\
+            from django.db import models
+            from .helpers import *
+
+            class Book(models.Model):
+                def published(self):
+                    ...
+
+                published.boolean = True
+            """,
+            filename="books/models.py",
+        )
+
+    def test_rebound_models_is_not_a_django_model(self):
+        check_noop(
+            """\
+            from django.db import models
+
+            models = get_other_models()
+
+            class Book(models.Model):
+                def published(self):
+                    ...
+
+                published.boolean = True
+            """,
+            filename="books/models.py",
+        )

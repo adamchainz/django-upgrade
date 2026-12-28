@@ -404,3 +404,47 @@ def test_send_mail_direct_import_all_functions():
         mail_managers("s", "m")
         """,
     )
+
+
+def test_local_mail_send_function_not_imported_from_django():
+    """A same-named local function is not a Django mail send function."""
+    check_transformed(
+        """\
+        from django.core.mail import get_connection
+
+
+        def send_mail(subject, message, connection=None):
+            pass
+
+
+        def notify():
+            send_mail("s", "m", connection=get_connection())
+        """,
+        """\
+        from django.core.mail import mailers
+
+
+        def send_mail(subject, message, connection=None):
+            pass
+
+
+        def notify():
+            send_mail("s", "m", connection=mailers.default)
+        """,
+    )
+
+
+def test_mailers_name_taken():
+    """Do not introduce the bare name mailers when the module binds it."""
+    check_noop(
+        """\
+        from django.core.mail import get_connection
+
+        mailers = object()
+
+
+        def notify():
+            conn = get_connection()
+            return conn
+        """,
+    )

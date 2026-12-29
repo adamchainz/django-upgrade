@@ -39,6 +39,7 @@ extensions = [
     "sphinx.ext.autodoc",
     "sphinx.ext.viewcode",
     "sphinx_copybutton",
+    "sphinx_llm.txt",
 ]
 
 # List of patterns, relative to source directory, that match files and
@@ -86,4 +87,14 @@ latex_documents = [
         "Adam Johnson",
         "manual",
     ),
+]
+
+# -- Options for sphinx-llm -------------------------------------------
+
+llms_txt_description = pyproject_toml_data["project"]["description"]
+llms_txt_full_build = True
+llms_txt_suppress_unknown_node_warnings = [
+    # Remove after the sphinx-markdown-builder release following 0.6.11.
+    "abbreviation",
+    "admonition",
 ]

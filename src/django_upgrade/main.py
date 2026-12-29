@@ -231,12 +231,17 @@ def fix_file(
             contents_bytes = fb.read()
 
     try:
-        contents_text_orig = contents_text = contents_bytes.decode()
+        contents_text_orig = contents_bytes.decode()
     except UnicodeDecodeError:
         print(f"{filename} is non-utf-8 (not supported)", file=sys.stderr)
         return 1
 
-    contents_text = apply_fixers(contents_text, settings, filename)
+    # The UTF-8 signature is not part of the source seen by Python's parser.
+    contents_text = apply_fixers(
+        contents_text_orig.removeprefix("\ufeff"), settings, filename
+    )
+    if contents_text_orig.startswith("\ufeff"):
+        contents_text = "\ufeff" + contents_text
 
     returncode = 0
     if contents_text != contents_text_orig:

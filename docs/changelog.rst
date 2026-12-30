@@ -6,6 +6,7 @@ Unreleased
 ----------
 
 * Drop Python 3.10 support.
+* Fix crashes when processing Python source with a UTF-8 byte order mark, preserving the mark in rewritten output.
 
 1.33.0 (2026-10-02)
 -------------------

@@ -5,6 +5,7 @@ import io
 import re
 import subprocess
 import sys
+from codecs import BOM_UTF8
 from contextlib import chdir
 from textwrap import dedent
 from unittest import mock
@@ -94,6 +95,49 @@ def test_main_file(tmp_path, capsys):
     out, err = capsys.readouterr()
     assert err == f"Rewriting {path}\n"
     assert path.read_text() == "from django.core.paginator import Paginator\n"
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_main_utf8_bom_file(tmp_path, capsys, check):
+    path = tmp_path / "example.py"
+    original = BOM_UTF8 + b"from django.core.paginator import QuerySetPaginator\r\n"
+    path.write_bytes(original)
+
+    args = ["--check", str(path)] if check else [str(path)]
+    assert main(args) == 1
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    if check:
+        assert err == f"Would rewrite {path}\n"
+        assert path.read_bytes() == original
+    else:
+        assert err == f"Rewriting {path}\n"
+        assert path.read_bytes() == (
+            BOM_UTF8 + b"from django.core.paginator import Paginator\r\n"
+        )
+
+
+def test_main_utf8_bom_stdin(capsys):
+    input_ = BOM_UTF8 + b"from django.core.paginator import QuerySetPaginator\n"
+    stdin = io.TextIOWrapper(io.BytesIO(input_), "UTF-8")
+
+    with mock.patch.object(sys, "stdin", stdin):
+        assert main(["-"]) == 0
+
+    out, err = capsys.readouterr()
+    assert out == "\ufefffrom django.core.paginator import Paginator\n"
+    assert err == ""
+
+
+def test_main_utf8_bom_file_no_changes(tmp_path, capsys):
+    path = tmp_path / "example.py"
+    original = BOM_UTF8 + b"x = 1\n"
+    path.write_bytes(original)
+
+    assert main([str(path)]) == 0
+    assert capsys.readouterr() == ("", "")
+    assert path.read_bytes() == original
 
 
 def test_main_restores_gc_threshold(tmp_path):

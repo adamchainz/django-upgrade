@@ -14,7 +14,7 @@ from typing import Literal
 
 from tokenize_rt import Offset, Token, tokens_to_src
 
-from django_upgrade.ast import ast_start_offset
+from django_upgrade.ast import ast_start_offset, get_module_names
 from django_upgrade.data import Fixer, State, TokenFunc
 from django_upgrade.tokens import (
     OP,
@@ -24,6 +24,8 @@ from django_upgrade.tokens import (
     insert,
     reverse_find,
 )
+
+MODEL_ADMIN_ALIAS = "django_admin"
 
 fixer = Fixer(
     __name__,
@@ -38,6 +40,97 @@ def visit_Module(
     parents: tuple[ast.AST, ...],
 ) -> Iterable[tuple[Offset, TokenFunc]]:
     yield from visit_Module_or_ClassDef(state, node, parents)
+    if state.looks_like_models_file:
+        yield from visit_model_display_methods(state, node)
+
+
+def visit_model_display_methods(
+    state: State, module: ast.Module
+) -> Iterable[tuple[Offset, TokenFunc]]:
+    # Use an alias so adding this import cannot activate the regular fixer for
+    # unrelated functions on the next run. Skip when that alias is already used.
+    if MODEL_ADMIN_ALIAS in get_module_names(module) or any(
+        isinstance(node, ast.ImportFrom) and node.names[0].name == "*"
+        for node in ast.walk(module)
+    ):
+        return
+
+    # A rebinding could make models.Model refer to an unrelated class.
+    for node in ast.walk(module):
+        if (
+            isinstance(node, ast.Name)
+            and node.id == "models"
+            and not isinstance(node.ctx, ast.Load)
+        ):
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if (alias.asname or alias.name.partition(".")[0]) != "models":
+                    continue
+                if not (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module == "django.db"
+                    and node.level == 0
+                    and node in module.body
+                    and alias.name == "models"
+                    and alias.asname is None
+                ):
+                    return
+        if (
+            isinstance(
+                node,
+                (
+                    ast.ClassDef,
+                    ast.FunctionDef,
+                    ast.AsyncFunctionDef,
+                    ast.ExceptHandler,
+                    ast.MatchAs,
+                    ast.MatchStar,
+                ),
+            )
+            and node.name == "models"
+        ):
+            return
+        if isinstance(node, ast.MatchMapping) and node.rest == "models":
+            return
+
+    model_import = None
+    add_import = False
+    for node in module.body:
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "django.db"
+            and node.level == 0
+            and node.col_offset == 0
+            and any(
+                alias.name == "models" and alias.asname is None for alias in node.names
+            )
+        ):
+            model_import = node
+        elif (
+            model_import is not None
+            and isinstance(node, ast.ClassDef)
+            and any(
+                isinstance(base, ast.Attribute)
+                and base.attr == "Model"
+                and isinstance(base.value, ast.Name)
+                and base.value.id == "models"
+                for base in node.bases
+            )
+        ):
+            for change in visit_Module_or_ClassDef(
+                state, node, (module,), model_display_only=True
+            ):
+                if not add_import:
+                    yield (
+                        ast_start_offset(model_import),
+                        partial(
+                            insert,
+                            new_src=f"from django.contrib import admin as {MODEL_ADMIN_ALIAS}\n",
+                        ),
+                    )
+                    add_import = True
+                yield change
 
 
 @fixer.register(ast.ClassDef)
@@ -82,13 +175,15 @@ def visit_Module_or_ClassDef(
     state: State,
     node: ast.Module | ast.ClassDef,
     parents: tuple[ast.AST, ...],
+    *,
+    model_display_only: bool = False,
 ) -> Iterable[tuple[Offset, TokenFunc]]:
     # Potential action and display functions to details of assigned attributes
     funcs: dict[str, FunctionDetails] = {}
 
     # Display functions take one arg (the model instance), but will also take
     # self inside classes
-    if isinstance(node, ast.Module):
+    if isinstance(node, ast.Module) or model_display_only:
         display_func_args = 1
     else:
         display_func_args = 2
@@ -97,7 +192,8 @@ def visit_Module_or_ClassDef(
     # but also directly when visiting a module. state.from_imports isn’t
     # populated yet when visiting a module... (could fix by doing two passes?)
     admin_imported = (
-        "admin" in state.from_imports["django.contrib"]
+        model_display_only
+        or "admin" in state.from_imports["django.contrib"]
         or "admin" in state.from_imports["django.contrib.gis"]
     )
 
@@ -140,7 +236,8 @@ def visit_Module_or_ClassDef(
             if (
                 # Django calls action functions with exactly three arguments,
                 # positionally (modeladmin, request, queryset)
-                (len(subnode.args.posonlyargs) + len(subnode.args.args)) == 3
+                not model_display_only
+                and (len(subnode.args.posonlyargs) + len(subnode.args.args)) == 3
                 and len(subnode.args.kwonlyargs) == 0
                 # TODO: check that no admin.action decorator already applied
             ):
@@ -188,7 +285,10 @@ def visit_Module_or_ClassDef(
             yield (
                 offset,
                 partial(
-                    decorate_function, funcdetails=funcdetails, decorated=decorated
+                    decorate_function,
+                    funcdetails=funcdetails,
+                    decorated=decorated,
+                    admin_name=MODEL_ADMIN_ALIAS if model_display_only else "admin",
                 ),
             )
             for name, assignnode in funcdetails.assignments.items():
@@ -205,12 +305,17 @@ def visit_Module_or_ClassDef(
 
 
 def decorate_function(
-    tokens: list[Token], i: int, *, funcdetails: FunctionDetails, decorated: bool
+    tokens: list[Token],
+    i: int,
+    *,
+    funcdetails: FunctionDetails,
+    decorated: bool,
+    admin_name: str,
 ) -> None:
     if decorated:
         i = reverse_find(tokens, i, name=OP, src="@")
     j, indent = extract_indent(tokens, i)
-    dec_src = f"{indent}@admin.{funcdetails.decorator}(\n"
+    dec_src = f"{indent}@{admin_name}.{funcdetails.decorator}(\n"
 
     # Pull args in predefined order
     names = NAME_MAPS[funcdetails.decorator]
